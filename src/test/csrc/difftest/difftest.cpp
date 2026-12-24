@@ -36,6 +36,58 @@
 #endif // CONFIG_DIFFTEST_QUERY
 
 Difftest **difftest = NULL;
+#ifdef KMH_INSTR_BATCH
+#include "instruction_window.h"
+#include <charconv>
+#include <cstring>
+
+#if !defined(CPU_XIANGSHAN_KMHV3) || NUM_CORES != 1 || defined(CONFIG_DIFFTEST_SQUASH) || defined(CONFIG_DIFFTEST_REPLAY)
+#error This experiment requires the uncompressed, single-core KMHv3 ABI
+#endif
+extern "C" void km_advance_state();
+extern "C" void km_activity();
+namespace {
+struct InstructionChecks {
+  InstructionWindow window;
+  uint64_t instructions = 0, packets = 0, checks = 0, fused = 0, tail = 0;
+  bool pipeline = false, pending = false, active = false;
+  DiffTestState last{};
+} batch;
+
+void init_instruction_checks(bool enabled) {
+  auto *value = std::getenv("DIFFTEST_N");
+  if (value) {
+    const auto *end = value + std::strlen(value);
+    auto result = std::from_chars(value, end, batch.window.period);
+    if (result.ec != std::errc() || result.ptr != end || !batch.window.period || !enabled) {
+      std::fprintf(stderr, "DIFFTEST_N requires a positive instruction count and enabled NEMU\n");
+      std::exit(2);
+    }
+  }
+  const auto *mode = std::getenv("GSIM_OVERLAP");
+  batch.pipeline = mode && !std::strcmp(mode, "1");
+  batch.active = enabled;
+}
+} // namespace
+
+int km_finish_checks(int status) {
+  if (!batch.active) return status;
+  batch.active = false;
+  if (batch.pending && status != STATE_ABORT) {
+    ++batch.tail;
+    ++batch.checks;
+    if (difftest[0]->proxy->compare(&batch.last)) {
+      std::fprintf(stderr, "DiffTest mismatch in final partial instruction window\n");
+      difftest[0]->proxy->display(&batch.last);
+      status = STATE_ABORT;
+    }
+  }
+  std::fprintf(stderr, "[diff] n=%lu overlap=%d instructions=%lu packets=%lu checks=%lu fused=%lu tail=%lu\n",
+               batch.window.period, batch.pipeline, batch.instructions, batch.packets, batch.checks, batch.fused, batch.tail);
+  km_activity();
+  return status;
+}
+#endif
 static volatile sig_atomic_t difftest_signal_handling = 0;
 
 static void difftest_signal_handler(int signo) {
@@ -70,6 +122,9 @@ static void difftest_register_exit_handlers() {
 }
 
 int difftest_init(bool enabled, size_t ramsize) {
+#ifdef KMH_INSTR_BATCH
+  init_instruction_checks(enabled);
+#endif
 #ifdef CONFIG_DIFFTEST_PERFCNT
   difftest_perfcnt_init();
 #endif // CONFIG_DIFFTEST_PERFCNT
@@ -665,6 +720,25 @@ inline int Difftest::check_all() {
 #endif
 
   num_commit = 0; // reset num_commit this cycle to 0
+#ifdef KMH_INSTR_BATCH
+  const bool exception = dut->event.valid;
+  bool boundary = false;
+  if (!exception) {
+    for (const auto &op: dut->commit) {
+      if (!op.valid) continue;
+      num_commit += 1 + op.nFused;
+      batch.fused += op.nFused;
+    }
+    if (num_commit) {
+      batch.instructions += num_commit;
+      ++batch.packets;
+      boundary = batch.window.add(num_commit);
+      // The reference and DPI consumers are ordered and still synchronous.
+      // Worker register-bank updates for T+1 do not access the T packet.
+      if (batch.pipeline && !boundary && !dut->trap.hasTrap && !dut->critical_error.valid) km_advance_state();
+    }
+  }
+#endif
   if (dut->event.valid) {
     if (int ret = arch_event_checker->step()) {
       return ret;
@@ -682,7 +756,9 @@ inline int Difftest::check_all() {
 #endif
     for (int i = 0; i < CONFIG_DIFF_COMMIT_WIDTH; i++) {
       if (dut->commit[i].valid) {
+#ifndef KMH_INSTR_BATCH
         num_commit += 1 + dut->commit[i].nFused;
+#endif
         if (int ret = instr_commit_checker[i]->step()) {
           return ret;
         }
@@ -708,6 +784,16 @@ inline int Difftest::check_all() {
     return DiffTestChecker::STATE_DIFF;
   }
 
+#ifdef KMH_INSTR_BATCH
+  batch.pending = !boundary && !exception && !pc_mismatch && num_commit && !dut->trap.hasTrap;
+  if (batch.pending) {
+    // An empty packet may overwrite the single DPI slot before host exit.
+    batch.last.regs = dut->regs;
+    batch.last.trap = dut->trap;
+    return DiffTestChecker::STATE_OK;
+  }
+  ++batch.checks;
+#endif
   if (proxy->compare(dut) || pc_mismatch) {
 #ifdef FUZZING
     if (in_disambiguation_state()) {

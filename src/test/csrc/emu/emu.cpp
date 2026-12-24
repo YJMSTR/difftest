@@ -29,6 +29,9 @@
 #include "difftest.h"
 #include "goldenmem.h"
 #include "refproxy.h"
+#ifdef KMH_INSTR_BATCH
+#include "instruction_window.h"
+#endif
 #endif // CONFIG_NO_DIFFTEST
 #ifdef ENABLE_RUNHEAD
 #include "runahead.h"
@@ -616,6 +619,9 @@ int Emulator::tick() {
 }
 
 int Emulator::is_finished() {
+#ifdef KMH_INSTR_BATCH
+  if (trapCode != STATE_RUNNING) trapCode = km_finish_checks(trapCode);
+#endif
   return
 #ifdef VERILATOR
       Verilated::gotFinish() ||
