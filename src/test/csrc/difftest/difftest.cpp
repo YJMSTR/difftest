@@ -45,6 +45,7 @@ Difftest **difftest = NULL;
 #error This experiment requires the uncompressed, single-core KMHv3 ABI
 #endif
 extern "C" void km_advance_state();
+extern "C" void km_reference_complete();
 extern "C" void km_activity();
 namespace {
 struct InstructionChecks {
@@ -88,6 +89,7 @@ int flush_packets(bool overlap) {
   batch.high_water = std::max(batch.high_water, batch.count);
   batch.reading = batch.frames;
   const int status = difftest_nstep(batch.count, true);
+  if (overlap && batch.pipeline) km_reference_complete();
   batch.count = batch.queued_instructions = 0;
   batch.reading = nullptr;
   if (status == STATE_RUNNING) difftest[0]->dut = live;
