@@ -18,5 +18,9 @@
 GsimSim::GsimSim() : dut(new SSimTop) {}
 
 GsimSim::~GsimSim() {
+#ifdef GSIM_STV
+  stv_release(dut);
+#else
   delete dut;
+#endif
 }

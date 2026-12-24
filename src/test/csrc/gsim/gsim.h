@@ -18,6 +18,12 @@
 
 #include "SimTop.h"
 
+#ifdef GSIM_STV
+// Called on the host thread before any model work for the new tick.
+void stv_enter(SSimTop *&dut);
+void stv_release(SSimTop *dut);
+#endif
+
 class GsimSim final : public Simulator {
 private:
   SSimTop *dut;
@@ -47,6 +53,9 @@ public:
     dut->set_reset(reset);
   }
   inline void step() override {
+#ifdef GSIM_STV
+    stv_enter(dut);
+#endif
     dut->step();
   }
 
