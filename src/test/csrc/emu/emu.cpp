@@ -29,6 +29,9 @@
 #include "difftest.h"
 #include "goldenmem.h"
 #include "refproxy.h"
+#ifdef KMH_INSTR_BATCH
+#include "instruction_window.h"
+#endif
 #endif // CONFIG_NO_DIFFTEST
 #ifdef ENABLE_RUNHEAD
 #include "runahead.h"
@@ -506,6 +509,11 @@ int Emulator::tick() {
 #endif // CONFIG_NO_DIFFTEST
 
   single_cycle();
+#if defined(KMH_INSTR_BATCH) && !defined(CONFIG_NO_DIFFTEST)
+  // Free-running post-reset guest clock: advances on every guest clock tick,
+  // including cycles with no commits and get_difftest_step() == 0.
+  km_window_guest_tick();
+#endif
 #ifdef CONFIG_NO_DIFFTEST
   args.max_cycles--;
 #endif // CONFIG_NO_DIFFTEST
@@ -616,6 +624,9 @@ int Emulator::tick() {
 }
 
 int Emulator::is_finished() {
+#ifdef KMH_INSTR_BATCH
+  if (trapCode != STATE_RUNNING) trapCode = km_finish_checks(trapCode);
+#endif
   return
 #ifdef VERILATOR
       Verilated::gotFinish() ||
