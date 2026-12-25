@@ -36,6 +36,100 @@
 #endif // CONFIG_DIFFTEST_QUERY
 
 Difftest **difftest = NULL;
+#ifdef KMH_INSTR_BATCH
+#include "instruction_window.h"
+#include <charconv>
+#include <cstring>
+
+#if !defined(CPU_XIANGSHAN_KMHV3) || NUM_CORES != 1 || defined(CONFIG_DIFFTEST_SQUASH) || defined(CONFIG_DIFFTEST_REPLAY)
+#error This experiment requires the uncompressed, single-core KMHv3 ABI
+#endif
+namespace {
+struct InstructionChecks {
+  InstructionWindow window;
+  uint64_t instructions = 0, packets = 0, checks = 0, fused = 0, tail = 0;
+  bool pending = false, active = false, queue = false;
+  static constexpr unsigned capacity = 128;
+  unsigned count = 0, queued_instructions = 0, high_water = 0;
+  uint64_t drains = 0, enqueued = 0, deferred_commits = 0;
+  DiffTestState *reading = nullptr;
+  DiffTestState last{}, frames[capacity];
+} batch;
+
+void init_instruction_checks(bool enabled) {
+  auto *value = std::getenv("DIFFTEST_N");
+  if (value) {
+    const auto *end = value + std::strlen(value);
+    auto result = std::from_chars(value, end, batch.window.period);
+    if (result.ec != std::errc() || result.ptr != end || !batch.window.period || !enabled) {
+      std::fprintf(stderr, "DIFFTEST_N requires a positive instruction count and enabled NEMU\n");
+      std::exit(2);
+    }
+  }
+  const auto *queue = std::getenv("GSIM_DIFF_BATCH");
+  batch.queue = batch.window.period > 1 && queue && !std::strcmp(queue, "1");
+  batch.active = enabled;
+}
+
+// The generated KMHv3 transport has one mutable slot. Freeze the complete
+// packet, not pointers into it. Replay all normal checkers in order and
+// restore the producer slot for the next DUT tick. No NEMU calls run on
+// the simulation workers.
+static_assert(CONFIG_DIFFTEST_BUFLEN == 1 && CONFIG_DIFFTEST_ZONESIZE == 1);
+int flush_packets() {
+  if (!batch.count) return STATE_RUNNING;
+  auto *live = difftest[0]->dut;
+  ++batch.drains;
+  batch.high_water = std::max(batch.high_water, batch.count);
+  batch.reading = batch.frames;
+  const int status = difftest_nstep(batch.count, true);
+  batch.count = batch.queued_instructions = 0;
+  batch.reading = nullptr;
+  if (status == STATE_RUNNING) difftest[0]->dut = live;
+  return status;
+}
+
+template<typename T, size_t N> bool any_valid(const T (&events)[N]) {
+  for (const auto &event: events) if (event.valid) return true;
+  return false;
+}
+
+bool feedback(const DiffTestState &s) {
+  if (s.trap.hasTrap || s.trap.hasWFI || s.event.valid || s.critical_error.valid || s.atomic.valid ||
+      s.lrsc.valid || s.cmo_inval.valid || s.non_reg_interrupt_pending.valid || s.mhpmevent_overflow.valid ||
+      s.sync_aia.valid || s.sync_custom_mflushpwr.valid || any_valid(s.sbuffer) || any_valid(s.uncache_mm_store) ||
+      any_valid(s.refill) || any_valid(s.l1tlb)) return true;
+#ifdef DEBUG_L2TLB
+  if (any_valid(s.l2tlb)) return true;
+#endif
+  for (const auto &op: s.commit) if (op.valid && (op.skip || op.special)) return true;
+  return false;
+}
+} // namespace
+
+int km_finish_checks(int status) {
+  if (!batch.active) return status;
+  batch.active = false;
+  if (status != STATE_ABORT) {
+    int pending_status = flush_packets();
+    if (pending_status != STATE_RUNNING) status = pending_status;
+  }
+  if (batch.pending && status != STATE_ABORT) {
+    ++batch.tail;
+    ++batch.checks;
+    if (difftest[0]->proxy->compare(&batch.last)) {
+      std::fprintf(stderr, "DiffTest mismatch in final partial instruction window\n");
+      difftest[0]->proxy->display(&batch.last);
+      status = STATE_ABORT;
+    }
+  }
+  std::fprintf(stderr, "[diff] n=%lu instructions=%lu packets=%lu checks=%lu fused=%lu tail=%lu\n",
+               batch.window.period, batch.instructions, batch.packets, batch.checks, batch.fused, batch.tail);
+  std::fprintf(stderr, "[batch] dispatches=%lu queued_frames=%lu queued_instructions=%lu max_frames=%u\n",
+               batch.drains, batch.enqueued, batch.deferred_commits, batch.high_water);
+  return status;
+}
+#endif
 static volatile sig_atomic_t difftest_signal_handling = 0;
 
 static void difftest_signal_handler(int signo) {
@@ -70,6 +164,9 @@ static void difftest_register_exit_handlers() {
 }
 
 int difftest_init(bool enabled, size_t ramsize) {
+#ifdef KMH_INSTR_BATCH
+  init_instruction_checks(enabled);
+#endif
 #ifdef CONFIG_DIFFTEST_PERFCNT
   difftest_perfcnt_init();
 #endif // CONFIG_DIFFTEST_PERFCNT
@@ -112,6 +209,30 @@ int difftest_state() {
 #include "common.h"
 
 int difftest_nstep(int step, bool enable_diff) {
+#ifdef KMH_INSTR_BATCH
+  if (batch.queue && !batch.reading && enable_diff && step) {
+    auto &s = *diffstate_buffer[0]->get(0, 0);
+    // Initialize the reference synchronously on the first real commit.
+    // Feedback and nonstandard transfers cannot overtake earlier packets.
+    if (!batch.instructions || step != 1 || feedback(s)) {
+      if (int rc = flush_packets(); rc != STATE_RUNNING) return rc;
+    } else {
+      unsigned count = 0;
+      for (const auto &op: s.commit) if (op.valid) count += 1 + op.nFused;
+      if (count || batch.count) {
+        batch.frames[batch.count++] = s;
+        ++batch.enqueued;
+        batch.queued_instructions += count;
+        batch.deferred_commits += count;
+        for (auto &op: s.commit) op.valid = 0;
+        for (auto &store: s.store) store.valid = 0;
+        if (batch.queued_instructions >= batch.window.period - batch.window.remainder ||
+            batch.count == batch.capacity) return flush_packets();
+        return STATE_RUNNING;
+      }
+    }
+  }
+#endif
 #ifdef CONFIG_DIFFTEST_PERFCNT
   difftest_calls[perf_difftest_nstep]++;
   difftest_bytes[perf_difftest_nstep] += 1;
@@ -147,6 +268,10 @@ void difftest_set_dut() {
 
 // difftest_step returns a trap code
 int difftest_step() {
+#ifdef KMH_INSTR_BATCH
+  if (batch.reading) difftest[0]->dut = batch.reading++;
+  else
+#endif
   difftest_set_dut();
 #ifdef CONFIG_DIFFTEST_QUERY
   difftest_query_step();
@@ -665,6 +790,22 @@ inline int Difftest::check_all() {
 #endif
 
   num_commit = 0; // reset num_commit this cycle to 0
+#ifdef KMH_INSTR_BATCH
+  const bool exception = dut->event.valid;
+  bool boundary = false;
+  if (!exception) {
+    for (const auto &op: dut->commit) {
+      if (!op.valid) continue;
+      num_commit += 1 + op.nFused;
+      batch.fused += op.nFused;
+    }
+    if (num_commit) {
+      batch.instructions += num_commit;
+      ++batch.packets;
+      boundary = batch.window.add(num_commit);
+    }
+  }
+#endif
   if (dut->event.valid) {
     if (int ret = arch_event_checker->step()) {
       return ret;
@@ -682,7 +823,9 @@ inline int Difftest::check_all() {
 #endif
     for (int i = 0; i < CONFIG_DIFF_COMMIT_WIDTH; i++) {
       if (dut->commit[i].valid) {
+#ifndef KMH_INSTR_BATCH
         num_commit += 1 + dut->commit[i].nFused;
+#endif
         if (int ret = instr_commit_checker[i]->step()) {
           return ret;
         }
@@ -708,6 +851,16 @@ inline int Difftest::check_all() {
     return DiffTestChecker::STATE_DIFF;
   }
 
+#ifdef KMH_INSTR_BATCH
+  batch.pending = !boundary && !exception && !pc_mismatch && num_commit && !dut->trap.hasTrap;
+  if (batch.pending) {
+    // An empty packet may overwrite the single DPI slot before host exit.
+    batch.last.regs = dut->regs;
+    batch.last.trap = dut->trap;
+    return DiffTestChecker::STATE_OK;
+  }
+  ++batch.checks;
+#endif
   if (proxy->compare(dut) || pc_mismatch) {
 #ifdef FUZZING
     if (in_disambiguation_state()) {
