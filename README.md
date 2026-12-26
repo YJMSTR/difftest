@@ -211,6 +211,26 @@ Please set the correct parameters for the interfaces.
 
 There are several plugins to improve the RTL-simulation and debugging process.
 
+### Topdown issue queue statistics
+
+The `topdown_iq_info_dpic` callback ranks valid, ready, unissued entries
+by functional unit and ROB index. For `n` entries with `k` contenders the
+work is `O(n + k log k)`. Issued entries and inactive entries need no rank.
+The packed interface, output padding and reference check frequency are unchanged.
+
+Build and run the standalone comparison against the pairwise definition:
+
+```sh
+out=$(mktemp -d)
+c++ -std=c++17 -O2 -pthread scripts/tests/topdown_iq.cpp \
+  src/test/csrc/plugin/topdown/topdown_iq_info.cpp -o "$out/iq-test"
+"$out/iq-test"
+```
+
+The test needs no RTL or reference model. To use the optimized callback,
+rebuild the simulator with this checkout of DiffTest. No new runtime flag
+is required. Only designs that call this plugin execute the new path.
+
 ### LightSSS: a lightweight simulation snapshot mechanism
 
 After the simulation aborts, we require some debugging information to assist locating the root cause, such as waveform and DUT/REF logs.

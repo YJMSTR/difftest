@@ -16,6 +16,9 @@
 
 #include "topdown_dpi.h"
 
+#include <algorithm>
+#include <vector>
+
 namespace {
 
 struct __attribute__((packed)) TopdownIQInfoFrame {
@@ -33,24 +36,48 @@ struct __attribute__((packed)) TopdownExtendedIQInfoFrame {
   uint8_t idealIssueTime;
 };
 
-static bool get_ideal_issue_time(int idx, int entries_num, const TopdownIQInfoFrame *in) {
-  int olderCanIssueNum = 0;
-  for (int j = 0; j < entries_num; j++) {
-    if (j == idx) {
-      continue;
-    }
-    bool valid_j = in[j].valid != 0;
-    bool src_ready = valid_j && in[j].srcReady != 0;
-    bool differentFlag = in[j].robFlag != in[idx].robFlag;
-    bool compare = in[j].robIdx < in[idx].robIdx;
-    bool older = differentFlag ^ compare;
-    bool sameFutype = in[j].futype == in[idx].futype;
-    olderCanIssueNum += older && src_ready && sameFutype && in[j].issued == 0;
-  }
+struct Candidate {
+  unsigned entry;
+  uint16_t index;
+  uint8_t type;
+  uint8_t flag;
+};
 
-  const bool valid = in[idx].valid != 0;
-  const bool src_ready = valid && in[idx].srcReady != 0;
-  return valid && ((src_ready && olderCanIssueNum < in[idx].pipeNum) || in[idx].issued);
+// The same set of entries needs a rank and contributes to other ranks.
+// Keep the scratch space private to each simulation thread.
+thread_local std::vector<Candidate> ready;
+
+void rank_candidates(const TopdownIQInfoFrame *in, TopdownExtendedIQInfoFrame *out) {
+  std::sort(ready.begin(), ready.end(), [](const Candidate &a, const Candidate &b) {
+    return a.type != b.type ? a.type < b.type : a.index < b.index;
+  });
+
+  // Compare the complete flag field, even if a caller supplies non-Boolean bytes.
+  // Initialize only the buckets used by this functional unit.
+  unsigned total[256], lower[256];
+  for (size_t begin = 0; begin < ready.size();) {
+    size_t end = begin;
+    do {
+      const auto flag = ready[end++].flag;
+      total[flag] = lower[flag] = 0;
+    } while (end < ready.size() && ready[end].type == ready[begin].type);
+    for (size_t i = begin; i < end; ++i) ++total[ready[i].flag];
+
+    while (begin < end) {
+      const size_t first = begin;
+      const unsigned at_or_above = end - first;
+      do {
+        const auto &c = ready[begin++];
+        // Same flag: strictly lower index. Different flag: equal or higher.
+        // The latter set excludes the entry itself, without a special case.
+        const unsigned same_at_or_above = total[c.flag] - lower[c.flag];
+        const unsigned older = lower[c.flag] + (at_or_above - same_at_or_above);
+        out[c.entry].idealIssueTime = older < in[c.entry].pipeNum;
+      } while (begin < end && ready[begin].index == ready[first].index);
+      // Tied indices must all see the same strict prefix.
+      for (size_t i = first; i < begin; ++i) ++lower[ready[i].flag];
+    }
+  }
 }
 
 } // namespace
@@ -60,7 +87,16 @@ extern "C" void topdown_iq_info_dpic(unsigned int entries_num, const svBitVecVal
   auto *out = reinterpret_cast<TopdownExtendedIQInfoFrame *>(out_bits);
 
   topdown_zero_bytes(out_bits, entries_num * sizeof(TopdownExtendedIQInfoFrame));
-  for (unsigned int i = 0; i < entries_num; i++) {
-    out[i].idealIssueTime = get_ideal_issue_time(i, entries_num, in);
+  ready.clear();
+  for (unsigned i = 0; i < entries_num; ++i) {
+    const auto &e = in[i];
+    if (!e.valid) continue;
+    if (e.issued) {
+      out[i].idealIssueTime = 1;
+    } else if (e.srcReady) {
+      // A zero-capacity entry still competes with its peers.
+      ready.push_back({i, e.robIdx, e.futype, e.robFlag});
+    }
   }
+  if (!ready.empty()) rank_candidates(in, out);
 }
