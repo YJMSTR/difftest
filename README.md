@@ -209,6 +209,27 @@ Please set the correct parameters for the interfaces.
 
 There are several plugins to improve the RTL-simulation and debugging process.
 
+### Top-down issue queue statistics
+
+The IQ callback groups valid, ready, unissued entries by functional unit
+and ranks them by ROB index. Ties share the same prefix count. The ROB wrap
+flag uses its low bit, including for inputs with nonzero padding. An entry
+with zero pipes cannot issue but still counts as a competitor. This changes
+neither the DPI interface nor the frequency of reference checks.
+
+To compare the callback with the pairwise definition without a simulator,
+run the following from the repository root:
+
+```sh
+work=$(mktemp -d)
+c++ -std=c++17 -O2 -pthread scripts/tests/topdown_iq.cpp \
+  src/test/csrc/plugin/topdown/topdown_iq_info.cpp -o "$work/test-iq"
+"$work/test-iq"
+```
+
+The test covers tied indices, wraparound, sparse and full queues, concurrent
+calls and padding of the last output word.
+
 ### LightSSS: a lightweight simulation snapshot mechanism
 
 After the simulation aborts, we require some debugging information to assist locating the root cause, such as waveform and DUT/REF logs.
